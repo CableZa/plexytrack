@@ -200,6 +200,27 @@ def get_managed_user_watch_counts(account, user_id) -> Dict[str, int]:
     }
 
 
+def resolve_local_account_id(plex_server, account) -> int:
+    """Return the server-local account id that ``PlexServer.history(accountID=...)`` filters on.
+
+    Plex keeps a per-server account table that is distinct from the global
+    plex.tv id: the server owner is account 1 there, while shared and home
+    users each have their own id. The id is resolved by matching the connecting
+    account's username against ``systemAccounts()`` so it is correct on any
+    server, and defaults to the owner (1) when that table cannot be read, for
+    example under a non-admin token.
+    """
+    try:
+        username = (getattr(account, "username", None) or getattr(account, "name", None) or "").lower()
+        if username:
+            for system_account in plex_server.systemAccounts():
+                if (getattr(system_account, "name", "") or "").lower() == username:
+                    return system_account.id
+    except Exception as exc:
+        logger.debug("Could not read systemAccounts(), defaulting to owner account 1: %s", exc)
+    return 1
+
+
 def get_owner_plex_history(account, mindate: Optional[str] = None) -> Tuple[
     Dict[str, Dict[str, Optional[str]]],
     Dict[str, Dict[str, Optional[str]]],
@@ -217,6 +238,7 @@ def get_owner_plex_history(account, mindate: Optional[str] = None) -> Tuple[
     """
     movies: Dict[str, Dict[str, Optional[str]]] = {}
     episodes: Dict[str, Dict[str, Optional[str]]] = {}
+    account_id = 1  # owner default; refined below once the server is available
 
     logger.info(
         "Fetching owner history using configured Plex server%s",
@@ -232,18 +254,9 @@ def get_owner_plex_history(account, mindate: Optional[str] = None) -> Tuple[
             logger.error("No Plex server available for owner history")
             return movies, episodes
         
-        # Get account ID from server instead of MyPlexAccount to avoid auto-discovery
-        try:
-            server_account = plex_server.account()
-            # server.account() returns an Account object which uses 'accountID',
-            # not 'id' (which is on MyPlexAccount).
-            account_id = getattr(server_account, 'accountID', None) or getattr(server_account, 'id', None)
-            if not account_id:
-                raise AttributeError("Account object has neither 'accountID' nor 'id'")
-        except Exception as exc:
-            logger.debug("Server account object has no ID attribute, using MyPlexAccount.id: %s", exc)
-            # Fallback to cached value or MyPlexAccount.id
-            account_id = getattr(plex_server, '_cached_account_id', None) or account.id
+        # history() filters on the server-local account id (the owner is 1),
+        # not the global plex.tv id, so resolve it from the connecting account.
+        account_id = resolve_local_account_id(plex_server, account)
         
         # Get owner history from the server, filtered by account ID
         # PlexAPI expects a datetime object for mindate, not an ISO string
@@ -359,7 +372,7 @@ def get_owner_plex_history(account, mindate: Optional[str] = None) -> Tuple[
                                         ratingKey=movie.ratingKey,
                                         mindate=scan_mindate_dt,
                                         maxresults=1,
-                                        accountID=account.id,
+                                        accountID=account_id,
                                     )
                                 )
                                 if user_history_for_movie:
@@ -405,7 +418,7 @@ def get_owner_plex_history(account, mindate: Optional[str] = None) -> Tuple[
                                         ratingKey=episode.ratingKey,
                                         mindate=scan_mindate_dt,
                                         maxresults=1,
-                                        accountID=account.id,
+                                        accountID=account_id,
                                     )
                                 )
                                 if user_history_for_ep:
