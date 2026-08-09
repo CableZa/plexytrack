@@ -422,6 +422,17 @@ def _mark_sync_finish(result: str) -> None:
     logger.info("Sync run finished (result=%s)", result)
 
 
+def _run_start_watermark() -> str:
+    """Return this run's start time as the next incremental-sync floor, so a watch
+    made during a still-running sync lands in the next run's window. Falls back to
+    the current time if the start was never recorded."""
+    with _sync_state_lock:
+        started = SYNC_STATE.get("started_at")
+    if started:
+        return started.replace("+00:00", "Z")
+    return datetime.utcnow().isoformat() + "Z"
+
+
 def ensure_directory(path: str) -> None:
     """Create ``path`` with 0700 permissions if missing."""
     if not os.path.isdir(path):
@@ -1646,7 +1657,7 @@ def _sync_dual():
 
     # Advance the shared Plex window only after both providers are done.
     if SYNC_WATCHED and not stop_event.is_set():
-        save_last_plex_sync(datetime.utcnow().isoformat() + "Z")
+        save_last_plex_sync(_run_start_watermark())
     logger.info("Dual-provider sync finished.")
 
 
@@ -2327,7 +2338,7 @@ def _sync_inner(provider=None, shared_last_sync=None, defer_save=False):
             logger.error("Discovery collections sync failed: %s", exc)
 
     if SYNC_WATCHED and not defer_save:
-        save_last_plex_sync(datetime.utcnow().isoformat() + "Z")
+        save_last_plex_sync(_run_start_watermark())
 
     # Persist the activity snapshot so the next run can skip unchanged
     # categories. Only stored after a full pass so a partial/aborted sync does
