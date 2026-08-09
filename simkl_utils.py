@@ -828,7 +828,13 @@ def _simkl_scrobble(headers: dict, action: str, item_data: dict, progress: float
         simkl_request("POST", f"/scrobble/{action}", headers, json=payload)
         return True
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Simkl scrobble/%s failed: %s", action, exc)
+        response = getattr(exc, "response", None)
+        if getattr(response, "status_code", None) == 404:
+            # Simkl replies 404 when it cannot match the item (e.g. it has no
+            # entry for those ids). That is an expected skip, not a failure.
+            logger.debug("Simkl scrobble/%s: no match on Simkl, skipping item", action)
+        else:
+            logger.warning("Simkl scrobble/%s failed: %s", action, exc)
         return False
 
 
