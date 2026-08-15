@@ -122,11 +122,73 @@ class TestSimklPlayback:
         mock_get.return_value = [{"movie": {"ids": {"imdb": "tt1"}}, "progress": 50.0}]
         plex_item = MagicMock()
         plex_item.duration = 7200000
+        plex_item.isWatched = False
+        plex_item.viewCount = 0
         mock_find.return_value = plex_item
         count = su.sync_playback_simkl_to_plex(MagicMock(), FH)
         assert count == 1
         plex_item.updateTimeline.assert_called_once()
         assert plex_item.updateTimeline.call_args[0][0] == 3600000
+
+    @patch("simkl_utils.delete_simkl_playback_item")
+    @patch("simkl_utils.get_simkl_playback_progress")
+    @patch("simkl_utils.find_item_by_guid")
+    def test_sync_simkl_to_plex_skips_stale_watched(self, mock_find, mock_get, mock_del):
+        # Watched in Plex more recently than the Simkl resume -> stale: skip + delete.
+        mock_get.return_value = [{
+            "id": 999, "movie": {"ids": {"imdb": "tt1"}},
+            "progress": 50.0, "paused_at": "2026-01-01T00:00:00Z",
+        }]
+        plex_item = MagicMock()
+        plex_item.duration = 7200000
+        plex_item.isWatched = True
+        plex_item.viewCount = 1
+        plex_item.lastViewedAt = "2026-02-01T00:00:00Z"
+        mock_find.return_value = plex_item
+        count = su.sync_playback_simkl_to_plex(MagicMock(), FH)
+        assert count == 0
+        plex_item.updateTimeline.assert_not_called()
+        mock_del.assert_called_once_with(FH, 999)
+
+    @patch("simkl_utils.delete_simkl_playback_item")
+    @patch("simkl_utils.get_simkl_playback_progress")
+    @patch("simkl_utils.find_item_by_guid")
+    def test_sync_simkl_to_plex_skips_watched_without_timestamp(self, mock_find, mock_get, mock_del):
+        # Watched in Plex, resume row has no paused_at -> can't prove stale:
+        # skip (don't resurrect) but don't delete an ambiguous row.
+        mock_get.return_value = [{
+            "id": 999, "movie": {"ids": {"imdb": "tt1"}}, "progress": 50.0,
+        }]
+        plex_item = MagicMock()
+        plex_item.duration = 7200000
+        plex_item.isWatched = True
+        plex_item.viewCount = 1
+        plex_item.lastViewedAt = "2026-02-01T00:00:00Z"
+        mock_find.return_value = plex_item
+        count = su.sync_playback_simkl_to_plex(MagicMock(), FH)
+        assert count == 0
+        plex_item.updateTimeline.assert_not_called()
+        mock_del.assert_not_called()
+
+    @patch("simkl_utils.delete_simkl_playback_item")
+    @patch("simkl_utils.get_simkl_playback_progress")
+    @patch("simkl_utils.find_item_by_guid")
+    def test_sync_simkl_to_plex_applies_rewatch(self, mock_find, mock_get, mock_del):
+        # Simkl resume is newer than the last Plex watch -> genuine re-watch: apply.
+        mock_get.return_value = [{
+            "id": 999, "movie": {"ids": {"imdb": "tt1"}},
+            "progress": 50.0, "paused_at": "2026-03-01T00:00:00Z",
+        }]
+        plex_item = MagicMock()
+        plex_item.duration = 7200000
+        plex_item.isWatched = True
+        plex_item.viewCount = 1
+        plex_item.lastViewedAt = "2026-02-01T00:00:00Z"
+        mock_find.return_value = plex_item
+        count = su.sync_playback_simkl_to_plex(MagicMock(), FH)
+        assert count == 1
+        plex_item.updateTimeline.assert_called_once()
+        mock_del.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

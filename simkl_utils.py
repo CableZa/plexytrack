@@ -957,6 +957,21 @@ def sync_playback_simkl_to_plex(plex, headers: dict) -> int:
             continue
         if plex_item is None:
             continue
+        # Already watched in Plex? Only honor the Simkl resume if it's genuinely
+        # newer than the watch (a re-watch in progress). Otherwise don't resurrect
+        # it in "Continue Watching". Delete the stale row (Simkl never clears it
+        # itself) only when we can PROVE it's older; if a timestamp is missing we
+        # can't tell, so just skip without destroying an ambiguous row.
+        if getattr(plex_item, "isWatched", False) or (getattr(plex_item, "viewCount", 0) or 0) > 0:
+            watched_at = to_iso_z(getattr(plex_item, "lastViewedAt", None))
+            paused_at = it.get("paused_at")
+            if not (paused_at and watched_at and safe_timestamp_compare(paused_at, watched_at)):
+                if paused_at and watched_at:  # provably older -> stale, clean up
+                    pid = it.get("id")
+                    if pid is not None:
+                        delete_simkl_playback_item(headers, pid)
+                continue
+            # else: resume is newer than the watch -> fall through and apply it.
         duration = getattr(plex_item, "duration", 0) or 0
         if duration <= 0:
             continue

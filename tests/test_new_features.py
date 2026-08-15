@@ -243,6 +243,8 @@ class TestSyncPlaybackTraktToPlex:
         plex_item.title = "Test Movie"
         plex_item.duration = 7200000
         plex_item.viewOffset = 0  # Currently at 0, should be updated to 50%
+        plex_item.isWatched = False
+        plex_item.viewCount = 0
 
         monkeypatch.setattr("trakt_utils.find_item_by_guid", lambda plex, guid: plex_item)
 
@@ -251,6 +253,62 @@ class TestSyncPlaybackTraktToPlex:
         plex_item.updateTimeline.assert_called_once()
         call_args = plex_item.updateTimeline.call_args
         assert call_args[0][0] == 3600000  # 50% of 7200000
+
+    def test_skips_stale_resume_on_watched(self, monkeypatch):
+        # Watched in Plex more recently than the Trakt resume -> stale: skip + delete.
+        from trakt_utils import sync_playback_trakt_to_plex
+
+        playback_items = [{
+            "id": 777, "type": "movie", "progress": 50.0,
+            "paused_at": "2026-01-01T00:00:00Z",
+            "movie": {"ids": {"imdb": "tt1234567"}},
+        }]
+        monkeypatch.setattr(
+            "trakt_utils.trakt_request",
+            lambda method, path, headers, **kw: SimpleNamespace(json=lambda: playback_items),
+        )
+        removed = []
+        monkeypatch.setattr("trakt_utils.remove_trakt_playback", lambda headers, pid: removed.append(pid))
+
+        plex_item = MagicMock()
+        plex_item.duration = 7200000
+        plex_item.isWatched = True
+        plex_item.viewCount = 1
+        plex_item.lastViewedAt = "2026-02-01T00:00:00Z"
+        monkeypatch.setattr("trakt_utils.find_item_by_guid", lambda plex, guid: plex_item)
+
+        sync_playback_trakt_to_plex(MagicMock(), {})
+
+        plex_item.updateTimeline.assert_not_called()
+        assert removed == [777]
+
+    def test_applies_newer_resume_on_watched(self, monkeypatch):
+        # Trakt resume is newer than the last Plex watch -> genuine re-watch: apply.
+        from trakt_utils import sync_playback_trakt_to_plex
+
+        playback_items = [{
+            "id": 777, "type": "movie", "progress": 50.0,
+            "paused_at": "2026-03-01T00:00:00Z",
+            "movie": {"ids": {"imdb": "tt1234567"}},
+        }]
+        monkeypatch.setattr(
+            "trakt_utils.trakt_request",
+            lambda method, path, headers, **kw: SimpleNamespace(json=lambda: playback_items),
+        )
+        removed = []
+        monkeypatch.setattr("trakt_utils.remove_trakt_playback", lambda headers, pid: removed.append(pid))
+
+        plex_item = MagicMock()
+        plex_item.duration = 7200000
+        plex_item.isWatched = True
+        plex_item.viewCount = 1
+        plex_item.lastViewedAt = "2026-02-01T00:00:00Z"
+        monkeypatch.setattr("trakt_utils.find_item_by_guid", lambda plex, guid: plex_item)
+
+        sync_playback_trakt_to_plex(MagicMock(), {})
+
+        plex_item.updateTimeline.assert_called_once()
+        assert removed == []
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
