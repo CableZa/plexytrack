@@ -1,0 +1,53 @@
+Review-Policy: opus-4.8-max-v1
+Reviewer-Model: claude-opus-4-8
+Reviewer-Effort: max
+Reviewed: 2026-09-11T10:21:32Z
+By: CableZa
+Signer-Model: claude-code
+Report-sha256: bc0466d31af73d0f
+
+Reviewer-Model: claude-opus-4-8
+Reviewer-Effort: max
+
+# Review — Prevent web UI freeze from full Plex history scan (81af4b2)
+
+Reviewer: fresh independent claude-opus-4-8 pass, max effort. Repo:
+CableZa/plexytrack, branch fix/plex-sync-watermark-race.
+
+## Scope
+Diff over Dockerfile, app.py, plex_utils.py:
+- Dockerfile: `ENV PLEXAPI_PLEXAPI_TIMEOUT=15`; waitress `--threads` 8 → 16.
+- app.py: background `/api/plex/history` via a job-poll pattern (`_history_jobs`,
+  `_history_jobs_lock`, `_run_history_scan`); endpoint returns 202 while running
+  and the cached result once ready.
+- plex_utils.py: `ponytail:` comment marking the O(N) per-item history() scan.
+
+## Findings
+1. (Low–med, semantic) 202 "running" response returned `success: False`, which a
+   client would read as failure and never poll. **FIXED** — now `success: True`.
+2. (Low) Status set to "running" before `Thread.start()`; if start() raised, the
+   entry would stay "running" forever. **FIXED** — start() wrapped in try/except
+   that pops the entry and returns an error on failure.
+3. (Low, note) Completed-but-uncollected `_history_jobs` entries never expire.
+   Bounded by distinct `server:user_id` keys (tiny here); `ts` stored so a TTL
+   sweep is trivial later. Not fixed — accepted.
+4. (Note, pre-existing) No dedup between the on-demand scan and the hourly
+   scheduled sync. Not introduced by this diff; flagged by the ponytail comment.
+   Out of scope.
+
+## Verified
+- Imports present: `time`, `Thread`, `Lock`, `wraps`. `job_key`/`start_new`
+  defined before use.
+- Concurrency: state transition to "running" happens inside the lock, so
+  concurrent requests cannot double-start; `Thread.start()` safely outside lock.
+- No frontend caller of `/api/plex/history` (grep of templates/static) — contract
+  change breaks nothing in-tree.
+- Scan functions are read-only (no file writes) — no new race with scheduled sync.
+- `PLEXAPI_PLEXAPI_TIMEOUT=15` is the correct plexapi config key and yields
+  `plexapi.TIMEOUT=15` at import; all PlexServer/MyPlexAccount constructions use
+  the default timeout, so every plexapi call is now capped at 15s.
+- `python3 compile()` passes on app.py and plex_utils.py.
+
+## Verdict
+Ship-able. The two confirmed correctness/contract findings (#1, #2) fixed;
+#3 accepted as bounded, #4 out of scope.
