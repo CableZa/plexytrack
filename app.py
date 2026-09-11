@@ -354,6 +354,12 @@ plex_account = None  # will hold MyPlexAccount instance
 _plex_connection_ok = False  # Flag: True after successful connection, False on failure
 _sync_lock = Lock()  # Prevent concurrent sync execution
 
+# Background jobs for /api/plex/history so its full-library scan never runs on a
+# waitress worker thread. Keyed by "server:user_id"; the client polls the same
+# endpoint until the scan reports done/error.
+_history_jobs = {}
+_history_jobs_lock = Lock()
+
 # Sync direction constants
 DIRECTION_BOTH = "both"
 DIRECTION_PLEX_TO_SERVICE = "plex_to_service"
@@ -3842,10 +3848,67 @@ def api_get_users():
         return jsonify({"success": False, "error": str(exc)})
 
 
+def _run_history_scan(job_key, account, user_id_int, server_name):
+    """Run the (potentially minutes-long) Plex history scan off the request thread.
+
+    Results are stored in ``_history_jobs`` for the client to collect by polling
+    ``/api/plex/history`` again.
+    """
+    try:
+        if user_id_int == account.id:
+            movies, episodes = get_owner_plex_history(account)
+        else:
+            movies, episodes = get_managed_user_plex_history(account, user_id_int, server_name)
+
+        history_items = []
+        for movie_data in list(movies.values())[:50]:  # Limit to 50 recent items
+            history_items.append({
+                "title": movie_data.get("title", "Unknown"),
+                "year": movie_data.get("year"),
+                "type": "movie",
+                "watched_at": movie_data.get("watched_at"),
+                "guid": movie_data.get("guid")
+            })
+        for episode_data in list(episodes.values())[:50]:  # Limit to 50 recent items
+            history_items.append({
+                "title": episode_data.get("title", "Unknown"),
+                "show_title": episode_data.get("show_title"),
+                "season": episode_data.get("season"),
+                "episode": episode_data.get("episode"),
+                "type": "episode",
+                "watched_at": episode_data.get("watched_at"),
+                "guid": episode_data.get("guid")
+            })
+        history_items.sort(key=lambda x: x.get("watched_at") or "", reverse=True)
+
+        result = {
+            "success": True,
+            "stats": {
+                "movies": len(movies),
+                "episodes": len(episodes),
+                "total": len(movies) + len(episodes),
+            },
+            "history": history_items[:100],  # Return up to 100 items
+            "user_id": user_id_int,
+            "server_name": server_name,
+        }
+        with _history_jobs_lock:
+            _history_jobs[job_key] = {"status": "done", "result": result, "ts": time.time()}
+    except Exception as exc:
+        logger.error("Failed to get user history: %s", exc)
+        with _history_jobs_lock:
+            _history_jobs[job_key] = {"status": "error", "error": str(exc), "ts": time.time()}
+
+
 @app.route("/api/plex/history", methods=["GET"])
 @login_required
 def api_get_user_history():
-    """API endpoint to get viewing history for a specific user."""
+    """API endpoint to get viewing history for a specific user.
+
+    The scan can take minutes on a large library, so it runs in a background
+    thread rather than on the waitress worker: the first call starts the scan
+    and returns 202; subsequent calls return the result once it is ready.
+    """
     auth_header = request.headers.get('Authorization')
     if not auth_header or not auth_header.startswith('Bearer '):
         return jsonify({"success": False, "error": "Authorization required"})
@@ -3892,57 +3955,41 @@ def api_get_user_history():
             plex_account = account
         
         user_id_int = int(user_id)
-        
-        # Get viewing history based on user type
-        if user_id_int == account.id:
-            # Owner history
-            movies, episodes = get_owner_plex_history(account)
-        else:
-            # Managed user history
-            movies, episodes = get_managed_user_plex_history(account, user_id_int, server_name)
-        
-        # Prepare history data
-        history_items = []
-        
-        # Add movies to history
-        for movie_data in list(movies.values())[:50]:  # Limit to 50 recent items
-            history_items.append({
-                "title": movie_data.get("title", "Unknown"),
-                "year": movie_data.get("year"),
-                "type": "movie",
-                "watched_at": movie_data.get("watched_at"),
-                "guid": movie_data.get("guid")
-            })
-        
-        # Add episodes to history
-        for episode_data in list(episodes.values())[:50]:  # Limit to 50 recent items
-            history_items.append({
-                "title": episode_data.get("title", "Unknown"),
-                "show_title": episode_data.get("show_title"),
-                "season": episode_data.get("season"),
-                "episode": episode_data.get("episode"),
-                "type": "episode",
-                "watched_at": episode_data.get("watched_at"),
-                "guid": episode_data.get("guid")
-            })
-        
-        # Sort by watched date (most recent first)
-        history_items.sort(key=lambda x: x.get("watched_at") or "", reverse=True)
-        
-        stats = {
-            "movies": len(movies),
-            "episodes": len(episodes),
-            "total": len(movies) + len(episodes)
-        }
-        
+        job_key = f"{server_name}:{user_id_int}"
+
+        # Collect a finished scan, or start one and tell the client to poll.
+        with _history_jobs_lock:
+            job = _history_jobs.get(job_key)
+            if job and job["status"] == "done":
+                _history_jobs.pop(job_key, None)
+                return jsonify(job["result"])
+            if job and job["status"] == "error":
+                _history_jobs.pop(job_key, None)
+                return jsonify({"success": False, "error": job["error"]})
+            start_new = not (job and job["status"] == "running")
+            if start_new:
+                _history_jobs[job_key] = {"status": "running", "ts": time.time()}
+
+        if start_new:
+            try:
+                Thread(
+                    target=_run_history_scan,
+                    args=(job_key, account, user_id_int, server_name),
+                    daemon=True,
+                ).start()
+            except Exception as exc:
+                # Don't leave a permanent "running" entry if the thread never starts.
+                with _history_jobs_lock:
+                    _history_jobs.pop(job_key, None)
+                logger.error("Failed to start history scan thread: %s", exc)
+                return jsonify({"success": False, "error": str(exc)})
+
         return jsonify({
             "success": True,
-            "stats": stats,
-            "history": history_items[:100],  # Return up to 100 items
-            "user_id": user_id_int,
-            "server_name": server_name
-        })
-        
+            "status": "running",
+            "message": "History scan started; poll this endpoint again for results.",
+        }), 202
+
     except Exception as exc:
         logger.error("Failed to get user history: %s", exc)
         return jsonify({"success": False, "error": str(exc)})

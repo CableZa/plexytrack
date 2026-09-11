@@ -336,6 +336,8 @@ def get_owner_plex_history(account, mindate: Optional[str] = None) -> Tuple[
         logger.error("Failed to fetch owner history: %s", exc)
 
     # Escanear elementos marcados manualmente como vistos (viewCount > 0)
+    # ponytail: O(watched items) — one history() round-trip per item makes this
+    # the ~7-min step; batch into fewer history() calls if scan time matters.
     logger.info("Scanning for manually marked watched items for owner...")
     # Convert mindate string to datetime for PlexAPI history() calls
     scan_mindate_dt = None
