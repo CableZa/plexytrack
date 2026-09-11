@@ -1,0 +1,52 @@
+Review-Policy: opus-4.8-max-v1
+Reviewer-Model: claude-opus-4-8
+Reviewer-Effort: max
+Reviewed: 2026-09-11T11:00:14Z
+By: CableZa
+Signer-Model: claude-code
+Report-sha256: 5deef7d4ae1066c7
+
+Reviewer-Model: claude-opus-4-8
+Reviewer-Effort: max
+
+# Review — Freeze early-warning diagnostics + runbook
+
+Reviewer: fresh independent claude-opus-4-8 pass, max effort. Repo:
+CableZa/plexytrack, branch fix/plex-sync-watermark-race. This commit adds
+diagnostics on top of the already-signed freeze fix (81af4b2).
+
+## Scope
+- app.py: import `g`; constants SLOW_REQUEST_WARN_SECONDS, REQUEST_INFLIGHT_WARN;
+  `_inflight`/`_inflight_lock` gauge; `before_request` timing + in-flight tracking
+  with high-concurrency warning; `teardown_request` decrement + slow-request
+  warning; start/finish/duration logging in `_run_history_scan`.
+- plex_utils.py: `import time`, SLOW_SCAN_WARN_SECONDS; scan-duration timing +
+  slow warnings in get_owner_plex_history and get_managed_user_plex_history;
+  reworded a comment to neutral text.
+- docs/RUNBOOK-web-ui-freeze.md: operational runbook.
+
+## Findings and resolution
+1. (Medium, CONFIRMED) In-flight gauge could decrement without a matching
+   increment: `_diag_request_start` is registered after `_security_before_request`,
+   which can short-circuit (bad Host / CSRF / forced-password) and skip the
+   increment, while `teardown_request` always fires and decremented — skewing the
+   gauge low exactly during a saturation burst. **FIXED** — increment now sets
+   `g._inflight_counted`; teardown decrements only when that flag is set.
+2. (Low, CONFIRMED) `SLOW_SCAN_WARN_SECONDS` defined in app.py was unused (the
+   plex_utils.py copy drives the warning). **FIXED** — removed from app.py.
+3. (Low, note) Non-numeric env values for the threshold vars crash at import.
+   Fail-fast is acceptable; not changed.
+4. (Nit, note) An early `return` in get_owner_plex_history skips the duration log
+   on that branch. No crash (`_elapsed` is local to the final block); not changed.
+
+## Verified
+- Log format-string arg counts all match; `request` valid in teardown_request;
+  `g._req_start` read via safe getattr; all `_inflight` access under the lock;
+  increment/decrement now balanced across short-circuit paths.
+- No AI/LLM/tooling references remain in the diff or runbook (the former
+  `ponytail:` comment reworded to `NOTE:`); runbook env-var names, defaults, and
+  endpoint-behavior claims match the code.
+- `python3 compile()` passes on app.py and plex_utils.py after the fixes.
+
+## Verdict
+Ship-able. Both confirmed findings fixed as prescribed; remaining items are notes.
