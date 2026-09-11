@@ -31,6 +31,7 @@ from flask import (
     url_for,
     has_request_context,
     jsonify,
+    g,
 )
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -360,6 +361,16 @@ _sync_lock = Lock()  # Prevent concurrent sync execution
 _history_jobs = {}
 _history_jobs_lock = Lock()
 
+# ---- Freeze early-warning diagnostics ------------------------------------
+# waitress serves from a fixed worker-thread pool (Dockerfile --threads). If
+# slow Plex calls pin most workers the UI appears frozen; these gauges surface
+# that condition in the logs *before* it becomes a full hang. Tune via env.
+SLOW_REQUEST_WARN_SECONDS = float(os.environ.get("SLOW_REQUEST_WARN_SECONDS", "10"))
+# Warn once concurrency reaches ~75% of a 16-thread pool.
+REQUEST_INFLIGHT_WARN = int(os.environ.get("REQUEST_INFLIGHT_WARN", "12"))
+_inflight = 0
+_inflight_lock = Lock()
+
 # Sync direction constants
 DIRECTION_BOTH = "both"
 DIRECTION_PLEX_TO_SERVICE = "plex_to_service"
@@ -676,6 +687,49 @@ def _security_before_request():
         return redirect(url_for("account_password_page"))
 
     return None
+
+
+@app.before_request
+def _diag_request_start():
+    """Start per-request timing and track how many requests are in flight."""
+    global _inflight
+    g._req_start = time.monotonic()
+    with _inflight_lock:
+        _inflight += 1
+        inflight = _inflight
+    # Only teardown for a request that got counted here may decrement, so an
+    # earlier before_request short-circuit can't skew the gauge downward.
+    g._inflight_counted = True
+    if inflight >= REQUEST_INFLIGHT_WARN:
+        logger.warning(
+            "High request concurrency: %d requests in flight — a slow Plex call "
+            "may be starving the waitress worker pool. Current: %s %s",
+            inflight, request.method, request.path,
+        )
+
+
+@app.teardown_request
+def _diag_request_end(exc=None):
+    """Release the in-flight counter and flag any request that ran too long."""
+    global _inflight
+    if getattr(g, "_inflight_counted", False):
+        with _inflight_lock:
+            if _inflight > 0:
+                _inflight -= 1
+            inflight = _inflight
+    else:
+        with _inflight_lock:
+            inflight = _inflight
+    start = getattr(g, "_req_start", None)
+    if start is None:
+        return
+    duration = time.monotonic() - start
+    if duration >= SLOW_REQUEST_WARN_SECONDS:
+        logger.warning(
+            "Slow request: %s %s took %.1fs (in-flight now %d)%s",
+            request.method, request.path, duration, inflight,
+            f" [error: {exc}]" if exc else "",
+        )
 
 
 @app.after_request
@@ -3854,6 +3908,8 @@ def _run_history_scan(job_key, account, user_id_int, server_name):
     Results are stored in ``_history_jobs`` for the client to collect by polling
     ``/api/plex/history`` again.
     """
+    scan_start = time.monotonic()
+    logger.info("Background history scan started (job=%s)", job_key)
     try:
         if user_id_int == account.id:
             movies, episodes = get_owner_plex_history(account)
@@ -3894,8 +3950,15 @@ def _run_history_scan(job_key, account, user_id_int, server_name):
         }
         with _history_jobs_lock:
             _history_jobs[job_key] = {"status": "done", "result": result, "ts": time.time()}
+        logger.info(
+            "Background history scan finished (job=%s) in %.1fs: %d movies, %d episodes",
+            job_key, time.monotonic() - scan_start, len(movies), len(episodes),
+        )
     except Exception as exc:
-        logger.error("Failed to get user history: %s", exc)
+        logger.error(
+            "Background history scan failed (job=%s) after %.1fs: %s",
+            job_key, time.monotonic() - scan_start, exc,
+        )
         with _history_jobs_lock:
             _history_jobs[job_key] = {"status": "error", "error": str(exc), "ts": time.time()}
 

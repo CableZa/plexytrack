@@ -1,8 +1,14 @@
 import logging
 import os
 import json
+import time
 from datetime import datetime
 from typing import Dict, Optional, Set, Tuple
+
+# A full history scan doing one history() round-trip per watched item can take
+# minutes on a large library; log a warning past this many seconds so a
+# degrading Plex server shows up in the logs before it stalls the UI.
+SLOW_SCAN_WARN_SECONDS = float(os.environ.get("SLOW_SCAN_WARN_SECONDS", "120"))
 
 from utils import (
     _parse_guid_value,
@@ -236,6 +242,7 @@ def get_owner_plex_history(account, mindate: Optional[str] = None) -> Tuple[
     Returns:
         Tuple of (movies_dict, episodes_dict) keyed by GUID
     """
+    _scan_start = time.monotonic()
     movies: Dict[str, Dict[str, Optional[str]]] = {}
     episodes: Dict[str, Dict[str, Optional[str]]] = {}
     account_id = 1  # owner default; refined below once the server is available
@@ -336,8 +343,8 @@ def get_owner_plex_history(account, mindate: Optional[str] = None) -> Tuple[
         logger.error("Failed to fetch owner history: %s", exc)
 
     # Escanear elementos marcados manualmente como vistos (viewCount > 0)
-    # ponytail: O(watched items) — one history() round-trip per item makes this
-    # the ~7-min step; batch into fewer history() calls if scan time matters.
+    # NOTE: O(watched items) — one history() round-trip per item; this is the
+    # dominant cost of the scan. Batch into fewer history() calls if it grows.
     logger.info("Scanning for manually marked watched items for owner...")
     # Convert mindate string to datetime for PlexAPI history() calls
     scan_mindate_dt = None
@@ -449,7 +456,17 @@ def get_owner_plex_history(account, mindate: Optional[str] = None) -> Tuple[
     except Exception as exc:
         logger.error("Failed to scan libraries for owner: %s", exc)
 
-    logger.info("Owner history: %d movies and %d episodes", len(movies), len(episodes))
+    _elapsed = time.monotonic() - _scan_start
+    logger.info(
+        "Owner history: %d movies and %d episodes (scan took %.1fs)",
+        len(movies), len(episodes), _elapsed,
+    )
+    if _elapsed >= SLOW_SCAN_WARN_SECONDS:
+        logger.warning(
+            "Owner history scan was slow (%.1fs) — Plex may be degraded; a scan this "
+            "long on a request thread is what starves the web worker pool.",
+            _elapsed,
+        )
     return movies, episodes
 
 
@@ -476,9 +493,10 @@ def get_managed_user_plex_history(account, user_id, server_name=None, mindate: O
     Returns:
         Tuple of (movies_dict, episodes_dict) keyed by GUID
     """
+    _scan_start = time.monotonic()
     movies: Dict[str, Dict[str, Optional[str]]] = {}
     episodes: Dict[str, Dict[str, Optional[str]]] = {}
-    
+
     logger.info(
         "Fetching history for managed user ID: %s using owner credentials%s",
         user_id,
@@ -736,8 +754,17 @@ def get_managed_user_plex_history(account, user_id, server_name=None, mindate: O
     except Exception as exc:
         logger.error("Failed to fetch managed user history: %s", exc)
         
-    logger.info("Managed user %s history: %d movies and %d episodes", user_id, len(movies), len(episodes))
-    
+    _elapsed = time.monotonic() - _scan_start
+    logger.info(
+        "Managed user %s history: %d movies and %d episodes (scan took %.1fs)",
+        user_id, len(movies), len(episodes), _elapsed,
+    )
+    if _elapsed >= SLOW_SCAN_WARN_SECONDS:
+        logger.warning(
+            "Managed user %s history scan was slow (%.1fs) — Plex may be degraded.",
+            user_id, _elapsed,
+        )
+
     if len(movies) == 0 and len(episodes) == 0:
         logger.warning("No content found for managed user %s - this might indicate a configuration issue", user_id)
         logger.warning("Recommendations:")
