@@ -1,4 +1,6 @@
-FROM python:3.11-slim
+FROM python:3.14-alpine@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+
+RUN apk add --no-cache tzdata
 
 WORKDIR /app
 
@@ -16,4 +18,3 @@ ENV PLEXAPI_PLEXAPI_TIMEOUT=15
 # so the app is safe to expose behind a reverse proxy. wsgi.py runs the same
 # startup initialization as `python app.py`.
 CMD ["waitress-serve", "--host=0.0.0.0", "--port=5030", "--threads=16", "wsgi:app"]
-
